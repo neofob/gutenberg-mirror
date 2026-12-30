@@ -15,6 +15,17 @@
 # collection synced into that subdirectory. rsync.ibiblio.org is tried as
 # a fallback if the primary host fails.
 #
+# With --english-only, only books whose catalog Language includes `en`
+# (exactly; multilingual books count, Middle English `enm` does not) are
+# mirrored. The script first downloads the official pg_catalog.csv.gz,
+# then passes rsync an --exclude-from list of non-English book
+# directories for each collection (main: digit hierarchy, e.g.
+# 1/3/0/0/13000/; generated: 13000/). Books absent from the (weekly)
+# catalog are kept. If the catalog cannot be fetched or parsed, the
+# script aborts rather than mirroring everything. Requires python3 and
+# curl (only in this mode). Shared top-level directories (GUTINDEX,
+# etext*/, images/, retired/) are still mirrored as in full mode.
+#
 # Default destination: /mnt/data/gutenberg
 #   ./mirror-gutenberg.sh
 #   ./mirror-gutenberg.sh /path/to/destination
@@ -34,6 +45,11 @@ PRIMARY_HOST="${GUTENBERG_HOST:-gutenberg.pglaf.org}"
 FALLBACK_HOST="${GUTENBERG_FALLBACK_HOST:-rsync.ibiblio.org}"
 RSYNC_TIMEOUT="${GUTENBERG_RSYNC_TIMEOUT:-600}"
 BWLIMIT="${GUTENBERG_BWLIMIT:-}"   # e.g. 500 (KiB/s); empty = unlimited
+CATALOG_URL="${GUTENBERG_CATALOG_URL:-https://www.gutenberg.org/cache/epub/feeds/pg_catalog.csv.gz}"
+CATALOG_FILE="${GUTENBERG_CATALOG_FILE:-}"  # local catalog (.csv or .csv.gz); skips download
+CATALOG_UA="${GUTENBERG_UA:-gutenberg-mirror/1.0 (rsync mirror; https://www.gutenberg.org/help/mirroring.html)}"
+ENGLISH_ONLY=0
+case "${GUTENBERG_ENGLISH_ONLY:-}" in 1|yes|YES|true|TRUE) ENGLISH_ONLY=1 ;; esac
 
 DEST=""
 PRINT_CRON=0
@@ -41,6 +57,8 @@ MODE="both"                        # both | main | generated
 DRY_RUN=0
 DELETE=1
 EXTRA_EXCLUDES=()                  # extra --exclude patterns, repeatable
+MAIN_EXCLUDE_FROM=""               # set by build_language_excludes()
+GENERATED_EXCLUDE_FROM=""
 
 log()  { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$*" >&2; }
 die()  { log "ERROR: $*"; exit 1; }
@@ -58,6 +76,17 @@ Arguments:
 Options:
   --main-only          Mirror only the main collection (gutenberg).
   --generated-only     Mirror only the generated collection (gutenberg-epub).
+  --english-only       Mirror only books whose catalog Language includes
+                       `en` (multilingual books count; `enm` does not).
+                       Downloads pg_catalog.csv.gz first; aborts if it
+                       cannot be fetched or parsed. Requires python3
+                       and curl. Implies --delete-excluded when --delete
+                       is on, so previously mirrored non-English books
+                       are pruned.
+  --catalog-url URL    Catalog download URL for --english-only
+                       (default: $CATALOG_URL).
+  --catalog-file FILE  Use a local catalog file (.csv or .csv.gz)
+                       instead of downloading (for --english-only).
   --no-delete          Do not delete files removed upstream (rsync
                        --delete is on by default, per upstream How-To).
   --dry-run            Show what would be transferred; change nothing.
@@ -71,11 +100,14 @@ Options:
 
 Environment:
   GUTENBERG_DEST, GUTENBERG_HOST, GUTENBERG_FALLBACK_HOST,
-  GUTENBERG_BWLIMIT, GUTENBERG_RSYNC_TIMEOUT (seconds, default $RSYNC_TIMEOUT)
+  GUTENBERG_BWLIMIT, GUTENBERG_RSYNC_TIMEOUT (seconds, default $RSYNC_TIMEOUT),
+  GUTENBERG_ENGLISH_ONLY (1/yes/true), GUTENBERG_CATALOG_URL,
+  GUTENBERG_CATALOG_FILE, GUTENBERG_UA
 
 Examples:
   ./mirror-gutenberg.sh
   ./mirror-gutenberg.sh --dry-run
+  ./mirror-gutenberg.sh --english-only
   ./mirror-gutenberg.sh --main-only --no-delete /mnt/data/gutenberg
   ./mirror-gutenberg.sh --print-cron
 EOF
@@ -84,15 +116,16 @@ EOF
 print_cron() {
     # Off-peak, twice-daily refresh as in the upstream example: main at
     # 04:15, generated at 16:15. Pick a different time to spread load.
-    local self
+    local self flags=""
     self="$(readlink -f -- "$0")"
+    (( ENGLISH_ONLY )) && flags=" --english-only"
     cat <<EOF
 # Project Gutenberg mirror — main collection (04:15 daily)
-15 4 * * * $self $DEST
+15 4 * * * $self$flags $DEST
 # Project Gutenberg mirror — generated collection (16:15 daily)
 # (Use --generated-only if you want the two on separate schedules; the
 #  default script mirrors both, so a single entry above is sufficient.)
-# 15 16 * * * $self --generated-only $DEST
+# 15 16 * * * $self --generated-only$flags $DEST
 EOF
 }
 
@@ -101,6 +134,13 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --main-only)      MODE="main"; shift ;;
         --generated-only) MODE="generated"; shift ;;
+        --english-only)   ENGLISH_ONLY=1; shift ;;
+        --catalog-url)
+            [[ $# -ge 2 ]] || die "--catalog-url requires a URL argument"
+            CATALOG_URL="$2"; shift 2 ;;
+        --catalog-file)
+            [[ $# -ge 2 ]] || die "--catalog-file requires a FILE argument"
+            CATALOG_FILE="$2"; shift 2 ;;
         --no-delete)      DELETE=0; shift ;;
         --dry-run)        DRY_RUN=1; shift ;;
         --bwlimit)
@@ -150,17 +190,84 @@ LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/gutenberg-mirror.lock"
 exec 9>"$LOCK_FILE" || die "cannot open lock file: $LOCK_FILE"
 flock -n 9 || die "another mirror run is already in progress (lock: $LOCK_FILE)"
 
+# Build --exclude-from files of non-English book directories from the
+# official catalog. Fail-closed: any fetch/parse problem aborts before
+# any rsync runs, rather than mirroring everything by mistake.
+build_language_excludes() {
+    command -v python3 >/dev/null 2>&1 || die "python3 is required for --english-only"
+    WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/gutenberg-mirror.XXXXXX")" \
+        || die "cannot create temp directory"
+    trap 'rm -rf -- "$WORKDIR"' EXIT
+
+    local catalog_path="$WORKDIR/catalog.csv.gz"
+    if [[ -n "$CATALOG_FILE" ]]; then
+        [[ -f "$CATALOG_FILE" ]] || die "catalog file not found: $CATALOG_FILE"
+        catalog_path="$CATALOG_FILE"
+    else
+        command -v curl >/dev/null 2>&1 || die "curl is required for --english-only"
+        log "Downloading catalog: $CATALOG_URL"
+        curl -fsSL --retry 3 -A "$CATALOG_UA" -o "$catalog_path" "$CATALOG_URL" \
+            || die "failed to download catalog from $CATALOG_URL"
+    fi
+
+    MAIN_EXCLUDE_FROM="$WORKDIR/exclude-main.txt"
+    GENERATED_EXCLUDE_FROM="$WORKDIR/exclude-generated.txt"
+    python3 - "$catalog_path" "$MAIN_EXCLUDE_FROM" "$GENERATED_EXCLUDE_FROM" <<'PY' \
+        || die "failed to build English-only exclude lists from catalog"
+import csv, gzip, re, sys
+
+catalog_path, main_out, generated_out = sys.argv[1:4]
+# Accept both .csv and .csv.gz (detect by magic bytes, not extension).
+with open(catalog_path, "rb") as fh:
+    is_gzip = fh.read(2) == b"\x1f\x8b"
+opener = gzip.open if is_gzip else open
+kept = excluded = skipped = 0
+main_patterns, gen_patterns = [], []
+with opener(catalog_path, "rt", newline="", encoding="utf-8-sig") as fh:
+    reader = csv.DictReader(fh)
+    if "Text#" not in (reader.fieldnames or []) or "Language" not in reader.fieldnames:
+        sys.exit("catalog is missing Text#/Language columns")
+    for row in reader:
+        book_id = (row.get("Text#") or "").strip()
+        if not book_id.isdigit():
+            skipped += 1
+            continue
+        codes = {c.strip().lower() for c in re.split(r"[;,]", row.get("Language") or "") if c.strip()}
+        if "en" in codes:
+            kept += 1
+            continue
+        excluded += 1
+        # Main tree: every digit except the last becomes a directory,
+        # then the full ID (e.g. 13000 -> 1/3/0/0/13000, 1342 -> 1/3/4/1342).
+        prefix, rest = book_id[:-1], book_id
+        main_patterns.append("/".join(prefix) + "/" + rest + "/" if prefix else rest + "/")
+        gen_patterns.append(rest + "/")
+if not kept or not excluded:
+    sys.exit(f"implausible catalog result: kept={kept} excluded={excluded}")
+for path, patterns in ((main_out, main_patterns), (generated_out, gen_patterns)):
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(sorted(patterns, key=lambda p: int(p.rstrip("/").split("/")[-1]))) + "\n")
+print(f"English-only: {kept} English, {excluded} excluded, {skipped} rows skipped (non-numeric ID)", file=sys.stderr)
+PY
+}
+
 # --- Sync helpers -----------------------------------------------------------
 sync_collection() {
-    local module="$1" target="$2"; shift 2
+    local module="$1" target="$2" exclude_from="${3:-}"; shift 3
     local -a extra=("$@")
     local -a hosts=("$PRIMARY_HOST")
     [[ -n "$FALLBACK_HOST" && "$FALLBACK_HOST" != "$PRIMARY_HOST" ]] \
         && hosts+=("$FALLBACK_HOST")
 
     local -a rsync_args=(-avHS --timeout "$RSYNC_TIMEOUT" --partial)
-    (( DELETE )) && rsync_args+=(--delete)
+    if (( DELETE )); then
+        rsync_args+=(--delete)
+        # --delete alone protects excluded files; --delete-excluded
+        # prunes non-English books mirrored by an earlier full run.
+        [[ -n "$exclude_from" ]] && rsync_args+=(--delete-excluded)
+    fi
     (( DRY_RUN )) && rsync_args+=(--dry-run)
+    [[ -n "$exclude_from" ]] && rsync_args+=(--exclude-from "$exclude_from")
     [[ -n "$BWLIMIT" ]] && rsync_args+=(--bwlimit "$BWLIMIT")
     local ex
     for ex in "${extra[@]+"${extra[@]}"}"; do rsync_args+=(--exclude "$ex"); done
@@ -181,6 +288,10 @@ sync_collection() {
     return 1
 }
 
+if (( ENGLISH_ONLY )); then
+    build_language_excludes
+fi
+
 # --- Prepare destination ----------------------------------------------------
 if (( ! DRY_RUN )); then
     case "$MODE" in
@@ -195,10 +306,10 @@ status=0
 if [[ "$MODE" = "both" || "$MODE" = "main" ]]; then
     # --exclude=cache: generated collection lives under cache/epub and
     # must not be removed by the main collection's --delete.
-    sync_collection gutenberg "$DEST/" cache || status=1
+    sync_collection gutenberg "$DEST/" "${MAIN_EXCLUDE_FROM:-}" cache || status=1
 fi
 if [[ "$MODE" = "both" || "$MODE" = "generated" ]]; then
-    sync_collection gutenberg-epub "$DEST/cache/epub/" || status=1
+    sync_collection gutenberg-epub "$DEST/cache/epub/" "${GENERATED_EXCLUDE_FROM:-}" || status=1
 fi
 
 if (( DRY_RUN )); then
