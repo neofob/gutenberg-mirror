@@ -1,0 +1,6 @@
+# Project Gutenberg mirror — main collection (04:15 daily)
+15 4 * * * /home/tuan/src/gutenberg-mirror/mirror-gutenberg.sh /mnt/data/gutenberg
+# Project Gutenberg mirror — generated collection (16:15 daily)
+# (Use --generated-only if you want the two on separate schedules; the
+#  default script mirrors both, so a single entry above is sufficient.)
+# 15 16 * * * /home/tuan/src/gutenberg-mirror/mirror-gutenberg.sh --generated-only /mnt/data/gutenberg
