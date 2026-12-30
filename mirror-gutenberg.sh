@@ -81,13 +81,13 @@ Options:
   --main-only          Mirror only the main collection (gutenberg).
   --generated-only     Mirror only the generated collection (gutenberg-epub).
   --english-only       Mirror only books whose catalog Language includes
-                       `en` (multilingual books count). Downloads
+                       \`en\` (multilingual books count). Downloads
                        pg_catalog.csv.gz first; aborts if it cannot be
                        fetched or parsed. Requires python3 and curl.
                        Implies --delete-excluded when --delete is on,
                        so previously mirrored non-English books are pruned.
   --include-middle-english
-                       Also keep Middle English (`enm`) books, in
+                       Also keep Middle English (\`enm\`) books, in
                        addition to English. Implies --english-only.
   --catalog-url URL    Catalog download URL for --english-only
                        (default: $CATALOG_URL).
