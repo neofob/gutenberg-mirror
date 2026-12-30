@@ -16,8 +16,10 @@
 # a fallback if the primary host fails.
 #
 # With --english-only, only books whose catalog Language includes `en`
-# (exactly; multilingual books count, Middle English `enm` does not) are
-# mirrored. The script first downloads the official pg_catalog.csv.gz,
+# (exactly; multilingual books count) are mirrored. Add
+# --include-middle-english to also keep Middle English (`enm`) books;
+# it implies --english-only on its own. The script first downloads the
+# official pg_catalog.csv.gz,
 # then passes rsync an --exclude-from list of non-English book
 # directories for each collection (main: digit hierarchy, e.g.
 # 1/3/0/0/13000/; generated: 13000/). Books absent from the (weekly)
@@ -50,6 +52,8 @@ CATALOG_FILE="${GUTENBERG_CATALOG_FILE:-}"  # local catalog (.csv or .csv.gz); s
 CATALOG_UA="${GUTENBERG_UA:-gutenberg-mirror/1.0 (rsync mirror; https://www.gutenberg.org/help/mirroring.html)}"
 ENGLISH_ONLY=0
 case "${GUTENBERG_ENGLISH_ONLY:-}" in 1|yes|YES|true|TRUE) ENGLISH_ONLY=1 ;; esac
+INCLUDE_MIDDLE_ENGLISH=0
+case "${GUTENBERG_INCLUDE_MIDDLE_ENGLISH:-}" in 1|yes|YES|true|TRUE) INCLUDE_MIDDLE_ENGLISH=1 ;; esac
 
 DEST=""
 PRINT_CRON=0
@@ -77,12 +81,14 @@ Options:
   --main-only          Mirror only the main collection (gutenberg).
   --generated-only     Mirror only the generated collection (gutenberg-epub).
   --english-only       Mirror only books whose catalog Language includes
-                       `en` (multilingual books count; `enm` does not).
-                       Downloads pg_catalog.csv.gz first; aborts if it
-                       cannot be fetched or parsed. Requires python3
-                       and curl. Implies --delete-excluded when --delete
-                       is on, so previously mirrored non-English books
-                       are pruned.
+                       `en` (multilingual books count). Downloads
+                       pg_catalog.csv.gz first; aborts if it cannot be
+                       fetched or parsed. Requires python3 and curl.
+                       Implies --delete-excluded when --delete is on,
+                       so previously mirrored non-English books are pruned.
+  --include-middle-english
+                       Also keep Middle English (`enm`) books, in
+                       addition to English. Implies --english-only.
   --catalog-url URL    Catalog download URL for --english-only
                        (default: $CATALOG_URL).
   --catalog-file FILE  Use a local catalog file (.csv or .csv.gz)
@@ -101,13 +107,15 @@ Options:
 Environment:
   GUTENBERG_DEST, GUTENBERG_HOST, GUTENBERG_FALLBACK_HOST,
   GUTENBERG_BWLIMIT, GUTENBERG_RSYNC_TIMEOUT (seconds, default $RSYNC_TIMEOUT),
-  GUTENBERG_ENGLISH_ONLY (1/yes/true), GUTENBERG_CATALOG_URL,
+  GUTENBERG_ENGLISH_ONLY (1/yes/true), GUTENBERG_INCLUDE_MIDDLE_ENGLISH
+  (1/yes/true), GUTENBERG_CATALOG_URL,
   GUTENBERG_CATALOG_FILE, GUTENBERG_UA
 
 Examples:
   ./mirror-gutenberg.sh
   ./mirror-gutenberg.sh --dry-run
   ./mirror-gutenberg.sh --english-only
+  ./mirror-gutenberg.sh --english-only --include-middle-english
   ./mirror-gutenberg.sh --main-only --no-delete /mnt/data/gutenberg
   ./mirror-gutenberg.sh --print-cron
 EOF
@@ -119,6 +127,7 @@ print_cron() {
     local self flags=""
     self="$(readlink -f -- "$0")"
     (( ENGLISH_ONLY )) && flags=" --english-only"
+    (( INCLUDE_MIDDLE_ENGLISH )) && flags="$flags --include-middle-english"
     cat <<EOF
 # Project Gutenberg mirror — main collection (04:15 daily)
 15 4 * * * $self$flags $DEST
@@ -135,6 +144,10 @@ while [[ $# -gt 0 ]]; do
         --main-only)      MODE="main"; shift ;;
         --generated-only) MODE="generated"; shift ;;
         --english-only)   ENGLISH_ONLY=1; shift ;;
+        --include-middle-english)
+            # "Middle English in addition to English": English-only
+            # filtering is the baseline, so this flag implies it.
+            INCLUDE_MIDDLE_ENGLISH=1 ENGLISH_ONLY=1; shift ;;
         --catalog-url)
             [[ $# -ge 2 ]] || die "--catalog-url requires a URL argument"
             CATALOG_URL="$2"; shift 2 ;;
@@ -212,11 +225,13 @@ build_language_excludes() {
 
     MAIN_EXCLUDE_FROM="$WORKDIR/exclude-main.txt"
     GENERATED_EXCLUDE_FROM="$WORKDIR/exclude-generated.txt"
-    python3 - "$catalog_path" "$MAIN_EXCLUDE_FROM" "$GENERATED_EXCLUDE_FROM" <<'PY' \
+    python3 - "$catalog_path" "$MAIN_EXCLUDE_FROM" "$GENERATED_EXCLUDE_FROM" \
+        "$(( INCLUDE_MIDDLE_ENGLISH ))" <<'PY' \
         || die "failed to build English-only exclude lists from catalog"
 import csv, gzip, re, sys
 
 catalog_path, main_out, generated_out = sys.argv[1:4]
+include_middle_english = sys.argv[4] == "1"
 # Accept both .csv and .csv.gz (detect by magic bytes, not extension).
 with open(catalog_path, "rb") as fh:
     is_gzip = fh.read(2) == b"\x1f\x8b"
@@ -233,7 +248,7 @@ with opener(catalog_path, "rt", newline="", encoding="utf-8-sig") as fh:
             skipped += 1
             continue
         codes = {c.strip().lower() for c in re.split(r"[;,]", row.get("Language") or "") if c.strip()}
-        if "en" in codes:
+        if "en" in codes or (include_middle_english and "enm" in codes):
             kept += 1
             continue
         excluded += 1
@@ -247,7 +262,8 @@ if not kept or not excluded:
 for path, patterns in ((main_out, main_patterns), (generated_out, gen_patterns)):
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(sorted(patterns, key=lambda p: int(p.rstrip("/").split("/")[-1]))) + "\n")
-print(f"English-only: {kept} English, {excluded} excluded, {skipped} rows skipped (non-numeric ID)", file=sys.stderr)
+label = "English + Middle English" if include_middle_english else "English"
+print(f"English-only: {kept} {label}, {excluded} excluded, {skipped} rows skipped (non-numeric ID)", file=sys.stderr)
 PY
 }
 
