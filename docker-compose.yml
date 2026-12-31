@@ -1,0 +1,24 @@
+# Default deployment for the Project Gutenberg mirror.
+#
+#   docker compose up -d --build   # build neofob/gutenberg-mirror:latest and start daily cron
+#   docker compose logs -f         # follow container output
+#   docker compose exec gutenberg-mirror tail -f /var/log/gutenberg-mirror.log
+#   docker compose down            # stop (data kept in the bind mount)
+#
+# The mirror runs at 04:15 container-local time (UTC by default), as
+# baked into the `crontab` file in this repository. Cron jobs do not
+# inherit `docker run -e` variables, so the schedule and GUTENBERG_*
+# settings for scheduled runs are set in `crontab` and take effect on
+# rebuild (`docker compose up -d --build`). The container path is fixed
+# at /mnt/data/gutenberg; only the host side of the bind mount is
+# configurable, via GUTENBERG_HOST_DEST in a `.env` file next to this
+# file or the shell environment (default /mnt/data/gutenberg).
+
+services:
+  gutenberg-mirror:
+    container_name: gutenberg-mirror
+    image: neofob/gutenberg-mirror:latest
+    build: .
+    restart: unless-stopped
+    volumes:
+      - "${GUTENBERG_HOST_DEST:-/mnt/data/gutenberg}:/mnt/data/gutenberg"

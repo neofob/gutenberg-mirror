@@ -1,0 +1,9 @@
+# Project Gutenberg mirror: daily at 04:15 (container local time, UTC by default).
+# Installed to /etc/cron.d/gutenberg by the Dockerfile. The job runs as
+# gutenberg (uid:gid 1000:1000) and logs to /var/log/gutenberg-mirror.log.
+# To enable English-only mirroring, add GUTENBERG_ENGLISH_ONLY=1 (and/or
+# GUTENBERG_INCLUDE_MIDDLE_ENGLISH=1) lines above the job and rebuild.
+# Cron jobs do not inherit `docker run -e` variables, so scheduled-run
+# settings belong here, not in the environment.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+15 4 * * * gutenberg /usr/local/bin/mirror-gutenberg.py >> /var/log/gutenberg-mirror.log 2>&1

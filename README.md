@@ -16,9 +16,11 @@ the script only transfers files that were added or changed upstream.
 
 | Tool | Needed for |
 |------|-----------|
-| `rsync` | All runs |
-| `python3`, `curl` | Only `--english-only` (catalog download/parse) |
-| `bash`, `flock`, `realpath` | Script internals (standard on Linux) |
+| `python3` | All runs (the script itself) |
+| `rsync` | All runs (the only external command it invokes) |
+
+Catalog download and parsing in `--english-only` mode use only the
+Python standard library (`urllib`), so no `curl` is needed.
 
 The destination (default `/mnt/data/gutenberg`) must be writable by the
 user running the script — e.g. run with `sudo`, or make the parent
@@ -31,16 +33,16 @@ the full archive is several million files and on the order of 2 TB.
 
 ```bash
 # Full mirror into the default destination (/mnt/data/gutenberg)
-./mirror-gutenberg.sh
+./mirror-gutenberg.py
 
 # Preview what would be transferred, changing nothing
-./mirror-gutenberg.sh --dry-run
+./mirror-gutenberg.py --dry-run
 
 # English only
-./mirror-gutenberg.sh --english-only
+./mirror-gutenberg.py --english-only
 
 # English plus Middle English
-./mirror-gutenberg.sh --english-only --include-middle-english
+./mirror-gutenberg.py --english-only --include-middle-english
 ```
 
 Run it from the repository root (the script is executable and self-contained).
@@ -48,7 +50,7 @@ Run it from the repository root (the script is executable and self-contained).
 ## Usage
 
 ```
-Usage: mirror-gutenberg.sh [DEST] [OPTIONS]
+Usage: mirror-gutenberg.py [DEST] [OPTIONS]
 ```
 
 `DEST` is an absolute destination directory (default `/mnt/data/gutenberg`,
@@ -104,13 +106,13 @@ gutenberg.pglaf.org::gutenberg-epub  -> <DEST>/cache/epub/
   `/mnt/data`, and `$HOME` are refused as a safety guard against
   destructive `--delete` runs.
 - English-only filtering is applied *before* syncing: the script parses
-  the official catalog and passes rsync an `--exclude-from` list of
-  non-English book directories (main tree: digit hierarchy, e.g.
-  `1/3/0/0/13000/`; generated: `13000/`). Books missing from the
-  (weekly) catalog are kept; if the catalog cannot be fetched or parsed,
-  the script aborts rather than mirroring everything. Shared top-level
-  directories (`GUTINDEX`, `etext*/`, `images/`, `retired/`) are still
-  mirrored in this mode.
+  the official catalog (downloaded with `urllib`) and passes rsync an
+  `--exclude-from` list of non-English book directories (main tree: digit
+  hierarchy, e.g. `1/3/0/0/13000/`; generated: `13000/`). Books missing
+  from the (weekly) catalog are kept; if the catalog cannot be fetched or
+  parsed, the script aborts rather than mirroring everything. Shared
+  top-level directories (`GUTINDEX`, `etext*/`, `images/`, `retired/`) are
+  still mirrored in this mode.
 
 ## Scheduling
 
@@ -118,23 +120,78 @@ Refresh daily, off-peak. Generate a crontab entry for the current
 checkout and destination:
 
 ```bash
-./mirror-gutenberg.sh --print-cron
+./mirror-gutenberg.py --print-cron
 ```
 
-A checked-in example is in `crontab/gutenberg` (install with
-`crontab crontab/gutenberg`); regenerate it if this repository moves,
-since it hard-codes the script's path.
+Install the printed entry with `crontab -` (or save it and install with
+`crontab <file>`); regenerate it if this repository moves, since it
+hard-codes the script's path.
+
+## Docker
+
+A `Dockerfile` (Debian Trixie Slim) runs the mirror as a daily cron job
+at 04:15 (container local time, UTC by default). The default
+`docker-compose.yml` builds it as `neofob/gutenberg-mirror:latest`,
+bind-mounts a host directory at `/mnt/data/gutenberg`, and restarts it
+unless stopped:
+
+```bash
+docker compose up -d --build
+docker compose logs -f
+docker compose down        # stop (data kept in the bind mount)
+```
+
+Only the host side of the bind mount is configurable: set
+`GUTENBERG_HOST_DEST` in a `.env` file next to `docker-compose.yml` (or
+the shell environment); it defaults to `/mnt/data/gutenberg`. The
+container path stays `/mnt/data/gutenberg` (note: do not mount at
+`/mnt/data`, which the script refuses).
+
+`crond` runs as root under `tini` as PID 1, which forwards signals to
+it and reaps zombie children; only the mirror job runs as the
+unprivileged `gutenberg` user (uid:gid `1000:1000`), logging to
+`/var/log/gutenberg-mirror.log` — check it with `docker compose exec
+gutenberg-mirror tail -f /var/log/gutenberg-mirror.log`. The first
+mirror waits for the next scheduled run. The generated entrypoint
+(`cronie-init`, created by the `Dockerfile`) fixes the destination and
+log file's ownership on start, so a first run against a bind-mount
+directory auto-created root-owned by the Docker daemon still works.
+
+The schedule and the `GUTENBERG_*` settings for scheduled runs are
+baked into the `crontab` file and installed as
+`/etc/cron.d/gutenberg` at build time. Cron jobs do not inherit
+`docker run -e` variables, so to change the schedule or enable
+English-only mirroring, edit `crontab` and rebuild (`docker compose up
+-d --build`) — there is no `MIRROR_*` runtime knob.
+
+Manual `docker run` works too:
+
+```bash
+docker build -t neofob/gutenberg-mirror:latest .
+docker run -d --name gutenberg-mirror \
+  -v /path/to/gutenberg-data:/mnt/data/gutenberg \
+  neofob/gutenberg-mirror:latest
+
+# Run the mirror once instead of starting cron, by passing arguments
+# (these runs read GUTENBERG_* from the environment as usual):
+docker run --rm -v /path/to/gutenberg-data:/mnt/data/gutenberg \
+  neofob/gutenberg-mirror:latest --dry-run
+```
 
 ## Testing
 
 ```bash
-./tests/test_mirror_gutenberg.sh
+python3 -m unittest discover -s tests -v
+# or directly:
+python3 tests/test_mirror_gutenberg.py
 ```
 
-The suite runs the real script against a **stub `rsync`** on `PATH` and a
-small fixture catalog — no network access is needed. It snapshots the
-arguments and `--exclude-from` contents the script would use and asserts,
-among other things:
+The suite (`tests/test_mirror_gutenberg.py`, standard-library
+`unittest`) runs the real script against a **stub `rsync`** on `PATH` and
+a small fixture catalog — no network access is needed except for a
+local-HTTP-server catalog-download test. It snapshots the arguments and
+`--exclude-from` contents the script would use and asserts, among other
+things:
 
 - exclude patterns for 1-, 2-, 4-, and 5-digit book IDs in both trees;
 - `en`, multilingual `de; en`, and `enm` / `fr; enm` handling with and
@@ -143,19 +200,24 @@ among other things:
   mode, and no filtering at all in default mode;
 - fail-closed behavior: a missing or empty catalog exits non-zero and
   `rsync` is never invoked;
-- `--print-cron` propagation of the language flags.
+- `--print-cron` propagation of the language flags;
+- fallback-host retry, `.csv.gz` catalogs, catalog download via
+  `urllib` (a stub `curl` proves it is never called), the run lock,
+  and destination-safety checks.
 
-It prints `passed=N failed=M` and exits non-zero on any failure.
-A manual smoke check is `./mirror-gutenberg.sh --help` and
-`bash -n mirror-gutenberg.sh`. A real `--dry-run` against the upstream
-servers is also possible, but it scans the full remote tree and is slow.
+It exits non-zero on any failure. A manual smoke check is
+`./mirror-gutenberg.py --help` and `python3 -m py_compile
+mirror-gutenberg.py`. A real `--dry-run` against the upstream servers
+is also possible, but it scans the full remote tree and is slow.
 
 ## Repository layout
 
 ```
-mirror-gutenberg.sh   The mirror script
+mirror-gutenberg.py   The mirror script
+Dockerfile            Docker image: daily cron mirror (debian:trixie-slim)
+docker-compose.yml    Default Compose deployment (neofob/gutenberg-mirror:latest)
+crontab               Docker cron entry, baked into the image as /etc/cron.d/gutenberg
 tests/                Offline test suite for the script
-crontab/gutenberg     Sample crontab entry
 AGENTS.md             Agent roles and workflow for this project
 LICENSE               GNU Affero General Public License v3
 ```
