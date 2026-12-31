@@ -20,5 +20,8 @@ services:
     image: neofob/gutenberg-mirror:latest
     build: .
     restart: unless-stopped
+    environment:
+      GUTENBERG_ENGLISH_ONLY: ${GUTENBERG_ENGLISH_ONLY:-}
+      GUTENBERG_INCLUDE_MIDDLE_ENGLISH: ${GUTENBERG_INCLUDE_MIDDLE_ENGLISH:-}
     volumes:
       - "${GUTENBERG_HOST_DEST:-/mnt/data/gutenberg}:/mnt/data/gutenberg"
